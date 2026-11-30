@@ -39,6 +39,13 @@ craft-pdf = { git = "https://github.com/storytold/craft-libs", version = "0.1.0"
 # The writers the Word and RTF exports map onto (storytold/craft-libs#793). craft-rtf, craft-wordmodel and
 # craft-docx move together: craft_rtf::doc::export takes its own revision's Document.
 craft-rtf = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "b8eaa8e2f3561f9fa27fcf3b7f67ce915e93caa3" }
+# Scanner settings, errors, page handling, the backend registry, ScanJob and the job journal, from
+# storytold/craft-libs#144 (closed upstream; carried on the fork below, applied onto e2dc681a3). The
+# `serde` feature is for the job journal and view the CLI and the tools write. craft-scan, craft-job
+# and craft-devices come from the same fork revision so there is one copy of each.
+craft-scan = { git = "https://github.com/kofinet/craft-libs", version = "0.1.0", rev = "2bea38b67fab499c60d4475e375975eec5a8abd1", features = ["serde"] }
+craft-job = { git = "https://github.com/kofinet/craft-libs", version = "0.1.0", rev = "2bea38b67fab499c60d4475e375975eec5a8abd1", features = ["serde"] }
+craft-devices = { git = "https://github.com/kofinet/craft-libs", version = "0.1.0", rev = "2bea38b67fab499c60d4475e375975eec5a8abd1" }
 # Shared Base64 encoder; use the existing RTF revision to reuse its codepage dependency.
 craft-mime = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "b8eaa8e2f3561f9fa27fcf3b7f67ce915e93caa3" }
 craft-csv = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "e2dc681a3" }
@@ -88,6 +95,7 @@ pdfcraft-engine = { path = "crates/engine", version = "0.22.0" }
 pdfcraft-platform = { path = "crates/platform", version = "0.22.0" }
 pdfcraft-ui-egui = { path = "crates/ui-egui", version = "0.22.0" }
 pdfcraft-automation = { path = "crates/automation", version = "0.22.0", default-features = false }
+pdfcraft-wia = { path = "crates/scan-wia", version = "0.22.0" }
 pdfcraft-prc = { package = "craft-prc", git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "e2dc681a3" }
 craft-prc = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "e2dc681a3" }
 pdfcraft-prc-render = { path = "crates/prc-render", version = "0.22.0" }
@@ -195,3 +203,9 @@ eframe = { git = "https://github.com/storytold/egui.git", rev = "725a39fca940f77
 egui_demo_lib = { git = "https://github.com/storytold/egui.git", rev = "725a39fca940f77149ffbb9c58eef405a16997bc" }
 egui_inspection = { git = "https://github.com/storytold/egui.git", rev = "725a39fca940f77149ffbb9c58eef405a16997bc" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+
+# craft-ui with the scanning component of storytold/craft-libs#112, applied onto e2dc681a3 (the rev
+# the other craft-libs crates use). A patch rather than a dependency so craft-update and the other
+# craft-libs crates that use craft-ui see this same copy.
+[patch."https://github.com/storytold/craft-libs"]
+craft-ui = { git = "https://github.com/kofinet/craft-libs", rev = "2bea38b67fab499c60d4475e375975eec5a8abd1" }

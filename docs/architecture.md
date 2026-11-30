@@ -84,7 +84,7 @@ The PDF object graph *is* the model (`crates/engine/README.md` §The editing mod
 
 ## Agent control
 
-Every user-facing feature is reachable headlessly (app-agents.md rule 14):
+Every user-facing feature is reachable headlessly (`AGENTS.md` §3):
 
 - the **command registry** (`crates/engine/src/commands.rs`, 184 commands) generates menus,
   shortcuts and the command palette;
@@ -95,8 +95,8 @@ Every user-facing feature is reachable headlessly (app-agents.md rule 14):
 
 ## Safety
 
-- `unsafe_code = "forbid"` workspace-wide; crates deny `unwrap`/`expect`/`panic!`; engine entry
-  points keep a last-resort `catch_unwind` (app-agents.md rule 13).
+- `unsafe_code = "forbid"` workspace-wide (one audited exception, the WIA backend `pdfcraft-wia`: [unsafe-audit.md](unsafe-audit.md)); crates deny `unwrap`/`expect`/`panic!`; engine entry
+  points keep a last-resort `catch_unwind` (`AGENTS.md` §4).
 - Every input-derived size is bounded (decompression, images, recursion, content per page).
 - `cargo xtask fuzz` runs nightly; every finding becomes a synthetic regression test.
 
