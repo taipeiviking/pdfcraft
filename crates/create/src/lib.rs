@@ -783,18 +783,29 @@ pub fn from_images_with_resolution(images: &[(String, Vec<u8>)], resolution: Ima
         ImageResolution::Dpi(dpi) if (1.0..=1200.0).contains(&dpi) => Some((dpi, dpi)),
         ImageResolution::Dpi(_) => return Err(CreateError::Invalid("image DPI must be finite and between 1 and 1200".into())),
     };
-    from_image_inputs(images.iter().map(|(name, bytes)| (name, bytes.as_slice(), dpi)))
+    from_image_inputs(images.iter().map(|(name, bytes)| (name, bytes.as_slice(), dpi, None)))
 }
 
 /// Create pages using each input's horizontal and vertical DPI, without resampling.
 /// Both axes must be positive. Encoded image buffers are borrowed.
 pub fn from_images_at_page_dpi<'a, N: AsRef<str>>(images: impl IntoIterator<Item = (N, &'a [u8], (u32, u32))>) -> Result<Document, CreateError> {
-    from_image_inputs(images.into_iter().map(|(name, bytes, (x, y))| (name, bytes, Some((f64::from(x), f64::from(y))))))
+    from_images_at_page_dpi_with_sheet(images.into_iter().map(|(name, bytes, dpi)| (name, bytes, dpi, None)))
 }
 
-fn from_image_inputs<'a, N: AsRef<str>>(images: impl IntoIterator<Item = (N, &'a [u8], Option<(f64, f64)>)>) -> Result<Document, CreateError> {
+/// Add optional portrait sheet dimensions in points per image. The sheet follows the orientation of the
+/// delivered raster, which occupies the top-left corner at its supplied DPI. A raster larger than
+/// the sheet keeps its own page size so no content is clipped.
+pub fn from_images_at_page_dpi_with_sheet<'a, N: AsRef<str>>(
+    images: impl IntoIterator<Item = (N, &'a [u8], (u32, u32), Option<(f64, f64)>)>,
+) -> Result<Document, CreateError> {
+    from_image_inputs(images.into_iter().map(|(name, bytes, (x, y), sheet)| (name, bytes, Some((f64::from(x), f64::from(y))), sheet)))
+}
+
+fn from_image_inputs<'a, N: AsRef<str>>(
+    images: impl IntoIterator<Item = (N, &'a [u8], Option<(f64, f64)>, Option<(f64, f64)>)>,
+) -> Result<Document, CreateError> {
     let mut images = images.into_iter().peekable();
-    let Some((name, _, _)) = images.peek() else {
+    let Some((name, _, _, _)) = images.peek() else {
         return Err(CreateError::Invalid("no images".into()));
     };
     let name = name.as_ref();
@@ -802,10 +813,13 @@ fn from_image_inputs<'a, N: AsRef<str>>(images: impl IntoIterator<Item = (N, &'a
     let mut doc = Document::new_empty();
     let mut tree = Pages::of(&doc)?;
     let mut profiles = Vec::new();
-    for (name, bytes, dpi) in images {
+    for (name, bytes, dpi, sheet) in images {
         let name = name.as_ref();
         if dpi.is_some_and(|(x, y)| x == 0.0 || y == 0.0) {
             return Err(CreateError::Image(name.into(), "image DPI must be positive on both axes".into()));
+        }
+        if sheet.is_some_and(|(width, height)| !(0.0 < width && width <= height && height <= MAX_SIDE)) {
+            return Err(CreateError::Image(name.into(), "sheet dimensions must be positive, bounded, and in portrait order".into()));
         }
         for img in embed(name, bytes, usize::MAX)? {
             let (dpi_x, dpi_y) = dpi.unwrap_or(img.dpi);
@@ -819,8 +833,13 @@ fn from_image_inputs<'a, N: AsRef<str>>(images: impl IntoIterator<Item = (N, &'a
             xobj.set(b"Im0".to_vec(), Object::Ref(xr));
             let mut res = Dict::new();
             res.set(b"XObject".to_vec(), Object::Dict(xobj));
-            let content = format!("q {w:.3} 0 0 {h:.3} 0 0 cm /Im0 Do Q\n").into_bytes();
-            tree.add(&mut doc, w, h, res, Some(content));
+            let fitted_sheet = sheet
+                .map(|(width, height)| if w > h { (height, width) } else { (width, height) })
+                .filter(|(width, height)| *width >= w && *height >= h);
+            let (page_width, page_height) = fitted_sheet.unwrap_or((w, h));
+            let y = fitted_sheet.map_or_else(|| "0".to_owned(), |(_, height)| format!("{:.3}", height - h));
+            let content = format!("q {w:.3} 0 0 {h:.3} 0 {y} cm /Im0 Do Q\n").into_bytes();
+            tree.add(&mut doc, page_width, page_height, res, Some(content));
         }
     }
     tree.finish(&mut doc)?;

@@ -81,8 +81,8 @@ fn contrasting_bounds(width: usize, height: usize, rgba: &[u8]) -> Option<(u32, 
     ))
 }
 
-/// White backing can leave only a faint shadow. Require a long right-edge shadow starting at
-/// the bed's top and an independent bottom-edge shadow close to where it ends.
+/// White backing can leave only a faint shadow. Require a long right-edge shadow in the
+/// upper part of the bed and an independent bottom-edge shadow near where it ends.
 fn pale_backing_bounds(width: usize, height: usize, rgba: &[u8]) -> Option<(u32, u32, u32, u32)> {
     const ROWS: usize = 64;
     if width < 40 || height < ROWS {
@@ -101,25 +101,34 @@ fn pale_backing_bounds(width: usize, height: usize, rgba: &[u8]) -> Option<(u32,
     let mut best = (0, 0, 0);
     let mut sides = Vec::new();
     for x in (first_x..last_x).step_by(x_step) {
-        let mut support = [false; ROWS];
-        let mut strong_support = 0;
+        let mut support = [0; ROWS];
         for (index, supported) in support.iter_mut().enumerate() {
             let y = index * height / ROWS;
             let (a, b) = (luma(x - x_flank, y)?, luma(x + x_flank, y)?);
             let center = luma(x - x_step, y)?.min(luma(x - 1, y)?).min(luma(x, y)?).min(luma(x + 1, y)?).min(luma(x + x_step, y)?);
             let contrast = a.min(b).saturating_sub(center);
-            *supported = a.min(b) >= 247 && center >= 223 && contrast > 0;
-            strong_support += usize::from(*supported && contrast >= 2);
+            if a.min(b) >= 247 && center >= 223 {
+                *supported = contrast;
+            }
         }
-        if strong_support < 8 || support.iter().take(8).filter(|&&hit| hit).count() < 4 {
+        if support.iter().filter(|&&contrast| contrast >= 2).count() < 8 {
             continue;
         }
         // Ignore isolated marks beyond the endpoint. A candidate needs support along a
         // substantial prefix and a blank area after it.
-        let end = support.windows(8).rposition(|band| band.iter().filter(|&&hit| hit).count() >= 3).map_or(0, |start| start + 8);
-        let Some(last) = support.iter().take(end).rposition(|&hit| hit) else { continue };
-        let count = support.iter().take(last + 1).filter(|&&hit| hit).count();
+        let end = support.windows(8).rposition(|band| band.iter().filter(|&&contrast| contrast > 0).count() >= 3).map_or(0, |start| start + 8);
+        let Some(last) = support.iter().take(end).rposition(|&contrast| contrast > 0) else { continue };
+        let count = support.iter().take(last + 1).filter(|&&contrast| contrast > 0).count();
         if !(ROWS / 4..ROWS - 3).contains(&last) || count * 2 < last {
+            continue;
+        }
+        let reaches_top = support.iter().take(8).filter(|&&contrast| contrast > 0).count() >= 4;
+        let faint = support.iter().take(last + 1).filter(|&&contrast| (1..=6).contains(&contrast)).count();
+        let Some(first) = support.iter().position(|&contrast| contrast > 0) else { continue };
+        // Native low-resolution scans can wash out the start of a physical shadow. When
+        // the early evidence is sparse, require a long, nearly continuous pale run.
+        let delayed_shadow = first <= ROWS / 5 && last - first >= ROWS / 3 && count * 5 >= (last - first + 1) * 4 && faint * 4 >= count * 3;
+        if !reaches_top && !delayed_shadow {
             continue;
         }
         sides.push((x, count));
@@ -133,11 +142,12 @@ fn pale_backing_bounds(width: usize, height: usize, rgba: &[u8]) -> Option<(u32,
     }
 
     const STRIPES: usize = 6;
-    const PER_STRIPE: usize = 16;
+    const PER_STRIPE: usize = 40;
     let pitch = height.div_ceil(ROWS);
     let end = last * height / ROWS;
     let y_flank = 5 * y_step;
     let mut bottom = None;
+    let mut first_supported_row = None;
     let mut best_support = 0;
     for y in (end.saturating_sub(pitch).max(y_flank)..(end + 2 * pitch).min(height - y_flank)).step_by(y_step) {
         let mut stripes = [0; STRIPES];
@@ -151,9 +161,15 @@ fn pale_backing_bounds(width: usize, height: usize, rgba: &[u8]) -> Option<(u32,
             }
         }
         let support = stripes.iter().sum::<usize>();
-        if support >= STRIPES * 3 && stripes.iter().filter(|&&hits| hits >= 2).count() >= 5 && support >= best_support {
-            bottom = Some(y);
-            best_support = support;
+        if support >= STRIPES * 4 && stripes.iter().filter(|&&hits| hits >= 2).count() >= 5 {
+            let first = *first_supported_row.get_or_insert(y);
+            if y - first > 8 * y_step {
+                return None;
+            }
+            if support >= best_support {
+                bottom = Some(y);
+                best_support = support;
+            }
         }
     }
     let (right, bottom) = ((right + x_flank).min(width), (bottom? + y_flank).min(height));
@@ -296,6 +312,25 @@ mod tests {
             }
         }
         assert_eq!(detect_page_bounds(160, 180, &with_outside_content), None);
+    }
+
+    #[test]
+    fn accepts_a_long_faint_shadow_when_its_leading_end_washes_out() {
+        let preview = |bottom: bool, first_row: u32| {
+            image(160, 180, |x, y| {
+                if x == 120 && (first_row..127).contains(&y) && !(55..62).contains(&y) {
+                    252
+                } else if bottom && y == 127 && x < 120 && x % 4 == 0 {
+                    254
+                } else {
+                    255
+                }
+            })
+        };
+        let corrected = detect_page_bounds(160, 180, &preview(true, 28)).unwrap();
+        assert!(corrected.2 > 120 && corrected.3 > 127);
+        assert_eq!(detect_page_bounds(160, 180, &preview(false, 28)), None);
+        assert_eq!(detect_page_bounds(160, 180, &preview(true, 42)), None);
     }
 
     #[test]
