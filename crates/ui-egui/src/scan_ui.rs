@@ -416,6 +416,27 @@ impl PaperCrop {
             Self::A3 => (297.0 * PT_PER_MM, 420.0 * PT_PER_MM),
         }
     }
+
+    /// Some WSD feeder BMPs tag 300 dpi pixels with the screen density. Check both
+    /// raster dimensions against the requested sheet, allowing for feeder margins.
+    fn feeder_density(self, page: &Page, requested: (u32, u32)) -> (u32, u32) {
+        let delivered = (page.dpi, page.dpi_y);
+        let near = |pixels: u32, mils, dpi| {
+            let expected = scan::pixels_for(mils, dpi);
+            expected > 0 && pixels <= expected && expected - pixels <= expected / 20
+        };
+        let (width, height) = self.extent_mils();
+        if page.format == "bmp"
+            && delivered == (96, 96)
+            && page.requested_dpi == requested.0
+            && near(page.width, width, requested.0)
+            && near(page.height, height, requested.1)
+        {
+            requested
+        } else {
+            delivered
+        }
+    }
 }
 
 /// The shared scanner picker plus what only this app needs from the driver: the full capabilities of
@@ -778,7 +799,30 @@ fn follow_capabilities(app: &mut PdfCraftApp) {
     if app.scan.draft.source != before {
         app.scan.advanced = None;
     }
-    let choices = source_choices(&scanner, effective_source(&app.scan.draft, &scanner));
+    let resolved = effective_source(&app.scan.draft, &scanner);
+    let choices = source_choices(&scanner, resolved);
+    let draft = &mut app.scan.draft;
+    let preferred = resolved == Source::Feeder && app.scan.color_a4_feeders.contains(scanner.port.as_ref().unwrap_or(&scanner.id));
+    if preferred && (draft.snapped_device != scanner.id || draft.snapped_source != draft.source || draft.snapped_resolved != resolved) {
+        draft.apply_color_document(&choices);
+        if choices.page_sizes.contains(&PageSize::A4) {
+            draft.page_size = Some(PageSize::A4);
+            draft.page_length = shared::PageLength::MatchSize;
+        }
+        draft.pages = 0;
+        draft.duplex = false;
+        draft.manual_duplex = false;
+        draft.pages_per_file = 0;
+        draft.dpi_y = None;
+        app.scan.feeder_defaults_active = true;
+    } else if !preferred && app.scan.feeder_defaults_active {
+        draft.color = Color::Gray;
+        draft.dpi = 300;
+        draft.page_size = None;
+        draft.page_length = shared::PageLength::Driver;
+        draft.intent = None;
+        app.scan.feeder_defaults_active = false;
+    }
     snap_choices(&mut app.scan.draft, &scanner, &choices);
 }
 
@@ -890,6 +934,8 @@ struct JobSlot {
 
 pub struct ScanJob {
     kind: ScanKind,
+    /// An explicitly sized WSD feeder pass, including the two requested resolutions.
+    feeder_sheet: Option<(PaperCrop, (u32, u32))>,
     /// The explicit paper crop of this pass, captured before its pages stream into the document.
     paper_crop: Option<PaperCrop>,
     /// Document Create opened from the first finished page.
@@ -933,6 +979,8 @@ struct AdvancedEdit {
 
 #[derive(Default)]
 pub struct ScanUi {
+    pub(crate) color_a4_feeders: std::collections::BTreeSet<String>,
+    feeder_defaults_active: bool,
     pub draft: ScanDraft,
     pub devices: Devices,
     pub job: Option<ScanJob>,
@@ -1374,6 +1422,23 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens) -> Scan
             source_notes(ui, &app.scan.draft, t, scanner);
             let effective = effective_source(&app.scan.draft, scanner);
             handling_notes(ui, &mut app.scan.draft, t, scanner, effective, busy);
+            if effective == Source::Feeder
+                && scanner
+                    .feeder_choices
+                    .as_ref()
+                    .is_some_and(|choices| choices.colors.contains(&Color::Rgb) && choices.page_sizes.contains(&PageSize::A4))
+            {
+                let key = scanner.port.as_ref().unwrap_or(&scanner.id);
+                let mut on = app.scan.color_a4_feeders.contains(key);
+                if ui.add_enabled(!busy, crate::widgets::checkbox(&mut on, tl!("Default to color A4 for this feeder"))).changed() {
+                    if on {
+                        app.scan.color_a4_feeders.insert(key.clone());
+                    } else {
+                        app.scan.color_a4_feeders.remove(key);
+                    }
+                    app.scan.draft.snapped_device.clear();
+                }
+            }
             ui.add_space(4.0);
             if ui.add_enabled(!busy, egui::Button::new(tl!("Advanced…"))).clicked() {
                 let mut draft = app.scan.draft.clone();
@@ -1893,7 +1958,7 @@ fn paper_size_menu(ui: &mut egui::Ui, draft: &mut ScanDraft, bed: (u32, u32), en
 fn preview_block(ui: &mut egui::Ui, draft: &mut ScanDraft, t: &Tokens, busy: bool, feeder: bool) {
     if feeder {
         ui.label(
-            egui::RichText::new(tl!("Preview is for the bed. Set a region in inches below, or leave it empty for the whole sheet."))
+            egui::RichText::new(tl!("The feeder advances the sheet. To preview and crop, place the page on the glass and select Bed."))
                 .small()
                 .color(t.text_muted),
         );
@@ -2723,6 +2788,21 @@ impl PdfCraftApp {
         };
         self.scan.draft.error = None;
         let hardware_duplex = settings.duplex;
+        let feeder_sheet = if duplex_source == Source::Feeder
+            && scanner.connection == Connection::Wsd
+            && settings.page_length == scan::PageLength::Size
+            && settings.region.is_none()
+            && !matches!(settings.rotation, Some(Rotation::Landscape | Rotation::Left))
+        {
+            settings.page_size.and_then(|size| size.extent_mils()).and_then(|extent| {
+                PaperCrop::STANDARD
+                    .into_iter()
+                    .find(|paper| paper.extent_mils() == extent)
+                    .map(|paper| (paper, (settings.dpi, settings.dpi_y.unwrap_or(settings.dpi))))
+            })
+        } else {
+            None
+        };
         let slot = Arc::new(Mutex::new(JobSlot { result: None, error_kind: None }));
         let progress = Arc::clone(&slot);
         // acquire lights the lamp or pulls a sheet. It never runs on this thread.
@@ -2794,6 +2874,7 @@ impl PdfCraftApp {
         }
         self.scan.job = Some(ScanJob {
             kind,
+            feeder_sheet,
             paper_crop: self.scan.draft.paper_crop,
             create_doc,
             pages_in_create,
@@ -3373,10 +3454,15 @@ impl PdfCraftApp {
             return Err(tl!("The scan produced no pages.").to_string());
         }
         let sheet = self.scan.job.as_ref().filter(|job| job.source == Source::Glass).and_then(|job| job.paper_crop).map(PaperCrop::extent_points);
-        let images = pages
-            .iter()
-            .enumerate()
-            .map(|(index, page)| (format!("scan-{}.{}", index + 1, page.format), page.bytes.as_slice(), (page.dpi, page.dpi_y), sheet));
+        let feeder = self.scan.job.as_ref().and_then(|job| job.feeder_sheet);
+        let images = pages.iter().enumerate().map(|(index, page)| {
+            let (dpi, sheet) = if let Some((paper, dpi)) = feeder {
+                (paper.feeder_density(page, dpi), Some(paper.extent_points()))
+            } else {
+                ((page.dpi, page.dpi_y), sheet)
+            };
+            (format!("scan-{}.{}", index + 1, page.format), page.bytes.as_slice(), dpi, sheet)
+        });
         self.session.create_from_images_at_page_dpi_with_sheet(images).map(Arc::unwrap_or_clone).map_err(|error| error.to_string())
     }
 
@@ -4001,6 +4087,21 @@ mod tests {
     }
 
     #[test]
+    fn sized_feeder_pages_use_scan_density_only_when_the_raster_matches() {
+        let mut page = tiny_bmp_page();
+        page.dpi = 96;
+        page.dpi_y = 96;
+        page.width = 2400;
+        for height in [3374, 3382] {
+            page.height = height;
+            assert_eq!(super::PaperCrop::A4.feeder_density(&page, (300, 300)), (300, 300));
+        }
+        page.width = 794;
+        page.height = 1122;
+        assert_eq!(super::PaperCrop::A4.feeder_density(&page, (300, 300)), (96, 96));
+    }
+
+    #[test]
     fn detected_crop_is_editable_and_an_unclear_preview_keeps_the_manual_crop() {
         use pdfcraft_platform::scan::{Page, PageSize, Region};
 
@@ -4110,13 +4211,14 @@ mod tests {
         let mut job = test_job(ScanKind::Insert(id), 0, Some(1));
         job.source = Source::Glass;
         app.scan.job = Some(job);
-        app.apply_scanned_pages(ScanKind::Insert(id), vec![tiny_bmp_page()]);
+        let native_page = pdfcraft_platform::scan::Page { dpi: 72, dpi_y: 72, ..tiny_bmp_page() };
+        app.apply_scanned_pages(ScanKind::Insert(id), vec![native_page]);
 
         let doc = app.session.get(id).expect("scan document");
         let (w, h) = PaperCrop::A4.extent_points();
         assert_eq!(doc.info.pages.len(), 2);
         assert!((f64::from(doc.info.pages[0].width) - w).abs() < 0.001 && (f64::from(doc.info.pages[0].height) - h).abs() < 0.001);
-        assert!((doc.info.pages[1].width - 0.48).abs() < 0.001 && (doc.info.pages[1].height - 0.48).abs() < 0.001);
+        assert_eq!((doc.info.pages[1].width, doc.info.pages[1].height), (2.0, 2.0));
     }
 
     #[test]
@@ -4248,6 +4350,7 @@ mod tests {
     fn test_job(kind: ScanKind, received: u32, expected_total: Option<u32>) -> super::ScanJob {
         super::ScanJob {
             kind,
+            feeder_sheet: None,
             paper_crop: None,
             create_doc: None,
             pages_in_create: 0,
